@@ -20,6 +20,7 @@ export class RohlikAPI {
   private readonly minRequestInterval: number = 100; // Minimum 100ms between requests
   private readonly maxRetries: number = 4;           // Retry attempts for HTTP 429/503
   private readonly retryBaseDelay: number = 500;     // Base backoff in ms (doubles per attempt)
+  private readonly maxRetryDelay: number = 10000;    // Cap any single wait (incl. Retry-After) at 10s
 
   constructor(credentials: RohlikCredentials) {
     this.credentials = credentials;
@@ -64,7 +65,12 @@ export class RohlikAPI {
     // The fixed 100ms throttle above spaces out sequential calls, but Knuspr
     // still answers 429 (Too Many Requests) under load — e.g. when a single
     // tool fans out many product/category lookups — and occasionally 503.
-    // Retry those with exponential backoff, honouring a Retry-After header.
+    // Retry those with exponential backoff, honouring (a capped) Retry-After.
+    //
+    // A 429 means the request was rejected before processing, so it is safe to
+    // retry for any method. A 503 is ambiguous for a non-idempotent write (a
+    // cart POST may already have gone through), so we only retry 503 for GETs.
+    const method = ((options.method as string) || 'GET').toUpperCase();
     let response!: Awaited<ReturnType<typeof fetch>>;
     for (let attempt = 0; ; attempt++) {
       response = await fetch(`${BASE_URL}${url}`, {
@@ -78,12 +84,13 @@ export class RohlikAPI {
         this.sessionCookies = setCookieHeader;
       }
 
-      if ((response.status === 429 || response.status === 503) && attempt < this.maxRetries) {
+      const retriable = response.status === 429 || (response.status === 503 && method === 'GET');
+      if (retriable && attempt < this.maxRetries) {
         const retryAfter = Number(response.headers.get('retry-after'));
-        const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        const backoff = Number.isFinite(retryAfter) && retryAfter > 0
           ? retryAfter * 1000
           : this.retryBaseDelay * 2 ** attempt;
-        await new Promise(resolve => setTimeout(resolve, delay));
+        await new Promise(resolve => setTimeout(resolve, Math.min(backoff, this.maxRetryDelay)));
         continue;
       }
       break;
@@ -562,7 +569,7 @@ export class RohlikAPI {
     }
   }
 
-  async getOrderDetail(orderId: string, includeCategories: boolean = true): Promise<any> {
+  async getOrderDetail(orderId: string, includeCategories: boolean = false): Promise<any> {
     await this.login();
 
     try {
