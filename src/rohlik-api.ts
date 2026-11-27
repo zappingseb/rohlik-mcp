@@ -21,6 +21,10 @@ export class RohlikAPI {
   private readonly maxRetries: number = 4;           // Retry attempts for HTTP 429/503
   private readonly retryBaseDelay: number = 500;     // Base backoff in ms (doubles per attempt)
   private readonly maxRetryDelay: number = 10000;    // Cap any single wait (incl. Retry-After) at 10s
+  // product id -> category list, cached across getOrderDetail calls on this
+  // instance so a tool that reads many orders (e.g. frequent-items) fetches
+  // each product's category at most once.
+  private readonly productCategoryCache = new Map<string, any[]>();
 
   constructor(credentials: RohlikCredentials) {
     this.credentials = credentials;
@@ -579,27 +583,28 @@ export class RohlikAPI {
       if (!includeCategories) return order;
 
       // The order endpoint returns a product `id` per item but no category.
-      // Categories must be fetched per product (no batch endpoint exists), so
-      // we dedupe by id and let makeRequest's throttle + 429 backoff keep us
-      // under the rate limit. Failures degrade gracefully (no category).
+      // Categories must be fetched per product (no batch endpoint exists). We
+      // dedupe through an instance-level cache (shared across orders, so a tool
+      // reading many orders fetches each product once) and let makeRequest's
+      // throttle + 429 backoff keep us under the rate limit. Failures degrade
+      // gracefully (no category).
       const items: any[] = order.items || order.products || [];
-      const categoryCache = new Map<string, any[]>();
 
       for (const item of items) {
         const productId = item.id ?? item.productId;
         if (productId == null) continue;
         const key = String(productId);
 
-        if (!categoryCache.has(key)) {
+        if (!this.productCategoryCache.has(key)) {
           try {
             const catResp = await this.makeRequest<any>(`/api/v1/products/${key}/categories`) as any;
-            categoryCache.set(key, catResp?.categories || catResp?.data?.categories || []);
+            this.productCategoryCache.set(key, catResp?.categories || catResp?.data?.categories || []);
           } catch {
-            categoryCache.set(key, []);
+            this.productCategoryCache.set(key, []);
           }
         }
 
-        const categories = categoryCache.get(key) || [];
+        const categories = this.productCategoryCache.get(key) || [];
         // level 0 = top-level department (e.g. "Süßes & Salziges").
         const main = categories.find((c: any) => c.level === 0) || categories[0];
         item.categories = categories;
